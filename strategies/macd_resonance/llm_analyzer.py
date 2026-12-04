@@ -163,12 +163,17 @@ class StockAnalyzer:
     # ============================================================
 
     def _call_llm(self, prompt: str) -> str:
-        """调用 LLM API，返回文本回复。失败返回空字符串。"""
+        """调用 LLM API，返回文本回复。失败返回空字符串。
+
+        重试策略（2026-12-04 改进）：
+        - 429 TPM限流：等 30s 再重试（TPM窗口=1分钟，2s 不够），不计入常规 retry
+        - 其他非200：等 2s 重试（原有逻辑）
+        - 响应体 KeyError（如 'content' 缺失）：单独捕获，不重试直接返回空
+        """
         if not LLM.get("enabled", False):
             return ""
         api_key = os.environ.get("LLM_API_KEY", "")
         if not api_key:
-            # 尝试从本地配置文件读取（仅本地调试用）
             local_config = os.path.join(
                 os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
                 "config", "llm_config.json",
@@ -190,7 +195,13 @@ class StockAnalyzer:
         temperature = LLM.get("temperature", 0.3)
         retry = LLM.get("retry", 1)
 
-        for attempt in range(retry + 1):
+        max_attempts = retry + 1
+        rate_limit_hits = 0
+        MAX_RATE_LIMIT_RETRIES = 2  # 429 最多额外重试 2 次
+
+        for attempt in range(max_attempts + MAX_RATE_LIMIT_RETRIES):
+            if attempt >= max_attempts and rate_limit_hits == 0:
+                break  # 常规重试用完且未遇到限流
             try:
                 resp = requests.post(
                     f"{api_base}/chat/completions",
@@ -206,21 +217,42 @@ class StockAnalyzer:
                     },
                     timeout=timeout,
                 )
+                if resp.status_code == 429:
+                    rate_limit_hits += 1
+                    if rate_limit_hits <= MAX_RATE_LIMIT_RETRIES:
+                        wait = 30 * rate_limit_hits  # 第一次等30s，第二次等60s
+                        print(f"[LLM] 429 TPM限流，等 {wait}s 后重试（第{rate_limit_hits}次）")
+                        time.sleep(wait)
+                        continue
+                    print(f"[LLM] 429 重试{MAX_RATE_LIMIT_RETRIES}次仍失败，跳过")
+                    return ""
+
                 if resp.status_code != 200:
                     print(f"[LLM] API 返回 {resp.status_code}: {resp.text[:200]}")
-                    if attempt < retry:
+                    if attempt < max_attempts - 1:
                         time.sleep(2)
                         continue
                     return ""
+
+                # 200 但响应体可能异常（KeyError 'content' 等）
                 data = resp.json()
-                content = data["choices"][0]["message"]["content"]
+                try:
+                    content = data["choices"][0]["message"]["content"]
+                except (KeyError, IndexError, TypeError) as e:
+                    print(f"[LLM] 响应体异常（{e}）: {str(data)[:200]}")
+                    return ""
                 return content.strip()
-            except Exception as e:
-                if attempt < retry:
+
+            except requests.exceptions.RequestException as e:
+                if attempt < max_attempts - 1:
                     time.sleep(2)
                     continue
+                print(f"[LLM] 网络错误: {e}")
+                return ""
+            except Exception as e:
                 print(f"[LLM] 调用失败: {e}")
                 return ""
+        return ""
 
     def _build_analysis_prompt(self, code: str, name: str, price: float,
                                 huangyang_score: Optional[int] = None) -> str:
