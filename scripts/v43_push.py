@@ -551,7 +551,10 @@ def main():
     try:
         now = now_bjt()
         # 下午14:30之后的扫描执行表现更新（一天一次足够）
-        if now.hour >= 14 and now.minute >= 30:
+        # 修复（2026-12-04）：原条件 `now.hour >= 14 and now.minute >= 30` 有逻辑错误——
+        #   要求 hour>=14 **且** minute>=30 同时成立，导致 15:00-15:29（minute=0-29）
+        #   不会触发 update_performance()。正确写法：14:30 之后 = hour>14 或 (hour==14 且 minute>=30)
+        if now.hour > 14 or (now.hour == 14 and now.minute >= 30):
             print("\n" + "=" * 50)
             print("📊 更新选股绩效跟踪...")
             stats = update_performance()

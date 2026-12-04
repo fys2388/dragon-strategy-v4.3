@@ -30,7 +30,12 @@ class PositionMonitor:
         try:
             if os.path.exists(POSITIONS_FILE):
                 with open(POSITIONS_FILE, "r", encoding="utf-8") as f:
-                    return json.load(f)
+                    data = json.load(f)
+                    # 兼容历史脏数据：positions.json 曾被写成 []（裸列表），
+                    # 正确格式是 {"capital": ..., "positions": [...]}
+                    if isinstance(data, list):
+                        return {"capital": 5000, "positions": data, "updated_at": None}
+                    return data
         except Exception:
             pass
         return {"capital": 5000, "positions": [], "updated_at": None}
