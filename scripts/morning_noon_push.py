@@ -111,8 +111,15 @@ def _market_section() -> list:
     indices = ds.get_market_indices()
     if indices:
         for code, data in indices.items():
+            close = float(data.get("close", 0) or 0)
             pct = float(data.get("change_pct", 0) or 0)
-            lines.append(f"  {'🟢' if pct > 0 else '🔴'} {data.get('name', code)}: {pct:+.2f}%")
+            name = data.get("name", code)
+            if close == 0:
+                # 盘前时段未开盘时收盘价可能为 0，涨跌幅会被算成 -100%，
+                # 显示"暂无数据"而非误导性数字（修复 2026-12-04）
+                lines.append(f"  ⚪ {name}: 暂无数据（未开盘）")
+            else:
+                lines.append(f"  {'🟢' if pct > 0 else '🔴'} {name}: {pct:+.2f}%")
     else:
         lines.append("  ⚠️ 指数行情获取失败")
     return lines
