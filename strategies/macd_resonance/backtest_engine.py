@@ -30,12 +30,64 @@ class BacktestEngine:
     # A股交易成本配置
     COMMISSION_RATE = 0.00025    # 佣金万2.5
     COMMISSION_MIN = 5.0         # 最低佣金5元
-    STAMP_TAX_RATE = 0.001       # 印花税千1（卖出）
+    STAMP_TAX_RATE = 0.0005      # 印花税万5（卖出，2023-08-28 起减半；原为千1）
     SLIPPAGE_RATE = 0.001        # 滑点0.1%
+
+    # 撮合规则配置（对齐真实可成交性）
+    LOT_SIZE = 100               # 买入最小单位：100 股整数倍
+    POSITION_PCT = 0.30          # 单只标的仓位
+    PREHEAT = 30                 # 预热交易日
 
     def __init__(self, enable_cost: bool = True):
         self.trades = []
         self.enable_cost = enable_cost
+        self.unfilled: List[Dict] = []   # 未成交记录（原因可追溯）
+
+    # ---------------- 撮合判定 ----------------
+
+    @staticmethod
+    def _limit_pct(code: str) -> float:
+        """涨跌停幅度：创业板/科创板 20%，其余 10%。
+
+        注：ST 股 5%、北交所 30% 未覆盖（数据源无逐日 ST 标记）。
+        """
+        code = str(code)
+        if code.startswith(("688", "689", "300", "301")):
+            return 0.20
+        return 0.10
+
+    @staticmethod
+    def _valid_price(*values) -> bool:
+        """价格是否有效（非空、非 NaN、为正）。"""
+        for v in values:
+            if not isinstance(v, (int, float)) or v != v or v <= 0:
+                return False
+        return True
+
+    def _bar_tradable(self, code: str, bar: Dict) -> tuple[bool, str]:
+        """判断执行日能否成交，返回 (可成交, 原因)。
+
+        覆盖三类现实约束：
+        1. 停牌（成交量为 0）
+        2. 一字涨停（全天最低价不低于涨停价，买不进）
+        3. 一字跌停（全天最高价不高于跌停价，卖不出）
+        """
+        o, h, l, c, v = bar["open"], bar["high"], bar["low"], bar["close"], bar["volume"]
+        if not self._valid_price(o, h, l, c):
+            return False, "数据缺失"
+        if v is None or float(v) <= 0:
+            return False, "停牌"
+        prev_close = bar["prev_close"]
+        if not self._valid_price(prev_close):
+            return True, ""
+        limit = self._limit_pct(code)
+        ceiling = prev_close * (1 + limit)
+        floor = prev_close * (1 - limit)
+        if l >= ceiling - 1e-6:
+            return False, "一字涨停"
+        if h <= floor + 1e-6:
+            return False, "一字跌停"
+        return True, ""
 
     def _calc_buy_cost(self, price: float, shares: int) -> Dict:
         """计算买入成本。"""
@@ -79,21 +131,35 @@ class BacktestEngine:
         if df.empty or len(df) < days:
             return {"status": "no_data", "code": stock_code, "message": "历史数据不足"}
 
+        self.unfilled = []   # 每次回测重置，避免批量回测时串数据
+
+        opens = df["open"].astype(float).values
         closes = df["close"].astype(float).values
         highs = df["high"].astype(float).values
         lows = df["low"].astype(float).values
-        volumes = df["volume"].astype(float).values
-        dates = df["date"].values if "date" in df.columns else list(range(len(df)))
+        volumes = (df["volume"].astype(float).values if "volume" in df.columns
+                   else [1.0] * len(df))
+        # 数据源列名是 datetime，兼容旧列名 date
+        if "datetime" in df.columns:
+            dates = df["datetime"].values
+        elif "date" in df.columns:
+            dates = df["date"].values
+        else:
+            dates = list(range(len(df)))
 
         capital = initial_capital
         position = 0  # 持仓数量
-        entry_price = 0
+        entry_price = 0.0
+        entry_commission = 0.0
         entry_date = None
+        entry_index = -1
+        entry_stop_pct = 0.95
+        entry_target_pct = 1.10
         trades = []
+        nav: List[Dict] = []   # 逐日净值曲线（收盘估值）
 
-        # 从第30天开始（预热期）
-        for i in range(30, len(df) - 1):
-            # 构建历史数据（到当前为止）
+        # i 为信号日，i+1 为执行日（次日开盘成交）
+        for i in range(self.PREHEAT, len(df) - 1):
             history = {
                 "closes": closes[: i + 1],
                 "highs": highs[: i + 1],
@@ -102,72 +168,93 @@ class BacktestEngine:
                 "dates": dates[: i + 1],
             }
 
-            current_price = closes[i]
+            j = i + 1
+            bar = {
+                "open": opens[j], "high": highs[j], "low": lows[j],
+                "close": closes[j], "volume": volumes[j],
+                "prev_close": closes[i],   # 信号日收盘 = 执行日前收
+            }
+            tradable, block_reason = self._bar_tradable(stock_code, bar)
 
-            # 如果持仓中，检查止损止盈
+            # 如果持仓中，检查止损止盈（跳空按实际成交价，遵守 T+1）
             if position > 0:
-                # 检查当日是否触发止损止盈
-                if lows[i + 1] <= entry_price * 0.95:  # 止损-5%
-                    signal_exit = entry_price * 0.95
-                    sell_info = self._calc_sell_cost(signal_exit, position)
-                    exit_price = sell_info["actual_price"]
-                    pnl = sell_info["total_revenue"] - entry_price * position - entry_commission
-                    capital += sell_info["total_revenue"]
-                    trades.append({
-                        "entry_date": str(entry_date),
-                        "exit_date": str(dates[i + 1]),
-                        "entry_price": round(entry_price, 2),
-                        "exit_price": round(exit_price, 2),
-                        "return_pct": round(pnl / (entry_price * position) * 100, 2),
-                        "pnl": round(pnl, 2),
-                        "reason": "stop_loss",
-                        "buy_commission": entry_commission,
-                        "sell_commission": sell_info["commission"],
-                        "stamp_tax": sell_info["stamp_tax"],
-                    })
-                    position = 0
-                    continue
-                elif highs[i + 1] >= entry_price * 1.10:  # 止盈+10%
-                    signal_exit = entry_price * 1.10
-                    sell_info = self._calc_sell_cost(signal_exit, position)
-                    exit_price = sell_info["actual_price"]
-                    pnl = sell_info["total_revenue"] - entry_price * position - entry_commission
-                    capital += sell_info["total_revenue"]
-                    trades.append({
-                        "entry_date": str(entry_date),
-                        "exit_date": str(dates[i + 1]),
-                        "entry_price": round(entry_price, 2),
-                        "exit_price": round(exit_price, 2),
-                        "return_pct": round(pnl / (entry_price * position) * 100, 2),
-                        "pnl": round(pnl, 2),
-                        "reason": "take_profit",
-                        "buy_commission": entry_commission,
-                        "sell_commission": sell_info["commission"],
-                        "stamp_tax": sell_info["stamp_tax"],
-                    })
-                    position = 0
-                    continue
+                stop_price = round(entry_price * entry_stop_pct, 3)
+                target_price = round(entry_price * entry_target_pct, 3)
+                exit_price, exit_reason = None, ""
+                if j > entry_index:  # T+1：买入当日不可卖
+                    if bar["open"] <= stop_price:        # 跳空低开：按开盘价成交
+                        exit_price, exit_reason = bar["open"], "stop_loss"
+                    elif bar["low"] <= stop_price:
+                        exit_price, exit_reason = stop_price, "stop_loss"
+                    elif bar["open"] >= target_price:    # 跳空高开：按开盘价成交
+                        exit_price, exit_reason = bar["open"], "take_profit"
+                    elif bar["high"] >= target_price:
+                        exit_price, exit_reason = target_price, "take_profit"
+
+                if exit_price is not None:
+                    if not tradable:
+                        # 跌停/停牌当日卖不出，记录原因，信号顺延到下一交易日重试
+                        self.unfilled.append(
+                            {"date": str(dates[j]), "reason": f"卖出受阻：{block_reason}"})
+                    else:
+                        sell_info = self._calc_sell_cost(exit_price, position)
+                        exit_fill = sell_info["actual_price"]
+                        pnl = sell_info["total_revenue"] - entry_price * position - entry_commission
+                        capital += sell_info["total_revenue"]
+                        trades.append({
+                            "entry_date": str(entry_date),
+                            "exit_date": str(dates[j]),
+                            "entry_price": round(entry_price, 2),
+                            "exit_price": round(exit_fill, 2),
+                            "return_pct": round(pnl / (entry_price * position) * 100, 2),
+                            "pnl": round(pnl, 2),
+                            "reason": exit_reason,
+                            "buy_commission": entry_commission,
+                            "sell_commission": sell_info["commission"],
+                            "stamp_tax": sell_info["stamp_tax"],
+                        })
+                        position = 0
+                        nav.append({"date": str(dates[j]), "equity": round(capital, 2)})
+                        continue
 
             # 如果空仓，检查是否买入
             if position == 0:
                 try:
                     signal = strategy_func(history, i)
                     if signal and signal.get("buy"):
-                        # 用次日开盘价买入（简化用收盘价）
-                        signal_price = closes[i + 1]
-                        buy_info = self._calc_buy_cost(signal_price, int(capital * 0.3 / signal_price))
-                        entry_price = buy_info["actual_price"]
-                        position = int(capital * 0.3 / entry_price)  # 30%仓位
-                        if position > 0:
-                            buy_info = self._calc_buy_cost(signal_price, position)
+                        if not tradable:
+                            # 涨停/停牌买不进，记录原因后放弃本次信号
+                            self.unfilled.append(
+                                {"date": str(dates[j]), "reason": f"买入受阻：{block_reason}"})
+                            nav.append({"date": str(dates[j]), "equity": round(capital, 2)})
+                            continue
+                        # 次日开盘价成交；开盘涨停但盘中打开时最多按涨停价成交
+                        limit = self._limit_pct(stock_code)
+                        signal_price = min(bar["open"], bar["prev_close"] * (1 + limit))
+                        shares = (int(capital * self.POSITION_PCT / signal_price / self.LOT_SIZE)
+                                  * self.LOT_SIZE)
+                        if shares < self.LOT_SIZE:
+                            self.unfilled.append(
+                                {"date": str(dates[j]), "reason": "买入受阻：资金不足一手"})
+                        else:
+                            buy_info = self._calc_buy_cost(signal_price, shares)
                             entry_price = buy_info["actual_price"]
                             capital -= buy_info["total_cost"]
-                            entry_date = dates[i + 1]
+                            position = shares
+                            entry_date = dates[j]
+                            entry_index = j
                             entry_commission = buy_info["commission"]
+                            # 止损止盈比例由策略函数给定，缺省 5% / 10%
+                            entry_stop_pct = float(signal.get("stop_loss", 0.95))
+                            entry_target_pct = float(signal.get("take_profit", 1.10))
                 except Exception:
                     continue
 
-        # 最后平仓
+            # 当日收盘估值，用于净值曲线与回撤
+            nav.append({"date": str(dates[j]),
+                        "equity": round(capital + position * closes[j], 2)})
+
+        # 最后平仓（按末日收盘价强制结算，标记 reason=end）
         if position > 0:
             sell_info = self._calc_sell_cost(closes[-1], position)
             exit_price = sell_info["actual_price"]
@@ -187,7 +274,8 @@ class BacktestEngine:
             })
 
         # 计算绩效指标
-        return self._calculate_metrics(trades, initial_capital, capital, stock_code)
+        return self._calculate_metrics(trades, initial_capital, capital, stock_code,
+                                       nav=nav, unfilled=list(self.unfilled))
 
     def _calculate_metrics(
         self,
@@ -195,13 +283,25 @@ class BacktestEngine:
         initial_capital: float,
         final_capital: float,
         stock_code: str,
+        nav: Optional[List[Dict]] = None,
+        unfilled: Optional[List[Dict]] = None,
     ) -> Dict[str, Any]:
-        """计算回测绩效指标。"""
+        """计算回测绩效指标。
+
+        最大回撤与夏普比率改为基于逐日净值曲线（nav），
+        不再用逐笔收益累加近似——原口径在空仓期不反映真实波动。
+        """
+        nav = nav or []
+        unfilled = unfilled or []
+
         if not trades:
             return {
                 "status": "no_trades",
                 "code": stock_code,
                 "total_trades": 0,
+                "unfilled_count": len(unfilled),
+                "unfilled": unfilled,
+                "nav_curve": nav,
                 "message": "回测期内无交易信号",
             }
 
@@ -214,23 +314,24 @@ class BacktestEngine:
         max_return = max(returns)
         min_return = min(returns)
 
-        # 最大回撤（基于交易序列）
-        cumulative = 0
-        peak = 0
-        max_drawdown = 0
-        for r in returns:
-            cumulative += r
-            peak = max(peak, cumulative)
-            drawdown = peak - cumulative
-            max_drawdown = max(max_drawdown, drawdown)
+        # 最大回撤：基于逐日净值曲线
+        equities = [initial_capital] + [p["equity"] for p in nav]
+        peak = equities[0]
+        max_drawdown = 0.0
+        for eq in equities:
+            peak = max(peak, eq)
+            if peak > 0:
+                max_drawdown = max(max_drawdown, (peak - eq) / peak * 100)
 
-        # 夏普比率（简化版）
+        # 夏普比率：基于逐日收益，年化 √252
         import statistics
-        if len(returns) > 1:
-            std = statistics.stdev(returns)
-            sharpe = (avg_return / std) * (252 ** 0.5) if std > 0 else 0
+        daily = [cur / prev - 1 for prev, cur in zip(equities, equities[1:]) if prev > 0]
+        if len(daily) > 1:
+            std = statistics.stdev(daily)
+            mean = sum(daily) / len(daily)
+            sharpe = (mean / std) * (252 ** 0.5) if std > 0 else 0.0
         else:
-            sharpe = 0
+            sharpe = 0.0
 
         total_return = (final_capital - initial_capital) / initial_capital * 100
 
@@ -252,6 +353,9 @@ class BacktestEngine:
             "total_commission": round(sum(t.get("buy_commission", 0) + t.get("sell_commission", 0) for t in trades), 2),
             "total_stamp_tax": round(sum(t.get("stamp_tax", 0) for t in trades), 2),
             "total_trading_cost": round(sum(t.get("buy_commission", 0) + t.get("sell_commission", 0) + t.get("stamp_tax", 0) for t in trades), 2),
+            "unfilled_count": len(unfilled),
+            "unfilled": unfilled,
+            "nav_curve": nav,
             "cost_enabled": self.enable_cost,
             "trades": trades,
         }

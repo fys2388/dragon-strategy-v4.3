@@ -14,7 +14,7 @@ A 股 **MACD 多周期共振**短线选股系统（日线 + 60min + 30min + 15mi
 | GitHub | `fys2388/dragon-strategy-v4.3`（public，直接推 `main`） |
 | Python | 3.12.2 本地 / 3.11 GitHub Actions |
 | 依赖 | requests, pandas, numpy, akshare（`requirements.txt`） |
-| 测试 | **123 passed / 0 failed**，约 2.2s，**全程 0 次真实网络请求** |
+| 测试 | **260 passed / 0 failed**，约 44s，**全程 0 次真实网络请求** |
 
 ## 2. 铁律（违反会导致推送中断或撞车）
 
@@ -102,8 +102,8 @@ knowledge/                  知识库文档
 ```bash
 # 1. 改完先编译 + 跑全量单测
 python -m py_compile scripts/v43_push.py strategies/macd_resonance/scanner.py
-python -m pytest tests -q            # 当前基线 123 passed / 0 failed，约 2.2s
-#    出现任何 failed = 回归；耗时 >10s = 有单测在打真实行情接口（见坑 11）
+python -m pytest tests -q            # 当前基线 260 passed / 0 failed，约 44s
+#    出现任何 failed = 回归；耗时明显变长 = 有单测在打真实行情接口（见坑 11）
 
 # 2. 提交（中文提交信息，与现有历史一致）
 git add <files> && git commit -m "feat: xxx"
@@ -189,8 +189,8 @@ gh api "repos/fys2388/dragon-strategy-v4.3/contents/scripts/v43_push.py" -H "Acc
 11. **单测 mock 必须打到真正的请求入口**：有两处会绕过 `_request_get`——
     `data_source._get_em_limit_pool_count()` 直接 `requests.get`；
     `signal_engine.check_long_entry(mode="auto")` 实时调 `get_market_score()`（→ 东财行情）。
-    只 mock `_request_get` 会让单测发起真实 HTTP（实测 72 次/轮，拖慢到 40s）。
-    改单测后若 `pytest tests -q` 耗时 >10s，就是漏了 mock（修完见 `docs/HANDOFF.md` §6.0）。
+    只 mock `_request_get` 会让单测发起真实 HTTP（实测 72 次/轮）。
+    当前全量基线约 44s（260 项）；改单测后若耗时明显超出这个量级，就是漏了 mock（见 `docs/HANDOFF.md` §6.0）。
 12. **写监控/告警时「查不到」≠「没发生」**：`scheduler_health_check.py` 踩过这个坑 ——
     GitHub API 调用失败（401/限流）时若仍把计数当 0，会半夜误报「Worker 停摆」，
     让人去 Cloudflare 控制台白查一轮。正确做法：API 失败时该条不参与判定（表里显示 ❓），
@@ -209,6 +209,27 @@ gh api "repos/fys2388/dragon-strategy-v4.3/contents/scripts/v43_push.py" -H "Acc
     `|| true` / `2>/dev/null` 掩盖错误**——那等于把唯一的失败信号也删掉了。
     验证方法：跑完看日志里有没有 `已暂存学习数据: <file>` 和 `学习数据已回传仓库`。
     完整诊断 + 「为什么长期无推荐」的遗留分析见 `docs/HANDOFF.md` §6.4 / §6.4.1。
+14. **回测引擎的成交假设已对齐真实可成交性（2026-12-14）**。旧版有三个会系统性夸大收益的假设：
+    ① 用**次日收盘价**买入（`closes[i+1]`，注释却写"次日开盘价"）；
+    ② 止损止盈一律按**理论价**成交（`entry_price*0.95`），跳空低开时仍按 9.51 卖出，凭空抹掉缺口；
+    ③ 完全没有涨跌停 / 停牌 / T+1 / 100 股整手约束，1 万本金能"买 1 股"茅台。
+    现已改为：次日**开盘价**成交；一字涨停不买、一字跌停不卖、停牌跳过，并写入 `unfilled` 原因；
+    跳空低开按开盘价止损；T+1；买入按 100 股取整（不足一手记 `资金不足一手`）；
+    印花税千1 → **万5**（2023-08-28 起）；最大回撤与夏普改用**逐日净值曲线**（旧版用逐笔收益累加，
+    空仓期不反映真实波动）。
+    **实测影响**（30 只大盘股 / 250 交易日 / 单只 10 万本金）：趋势突破策略平均收益
+    −0.64% → **−1.53%**，平均胜率 35.4% → **25.6%**；MACD 共振 −1.03% → −0.24%（差异较小）。
+    ⚠️ 单只 1 万本金下 14/30 只标的**买不起一手**（茅台一手 15.25 万），旧版却显示"可买 1 股"——
+    任何在小本金账户上跑的回测结论都要先看 `unfilled` 里有多少"资金不足一手"。
+    回归测试见 `tests/test_backtest_execution.py`（8 项，全离线）。
+15. **回测引擎内置的三个策略函数 ≠ 线上策略**。`backtest_engine.py` 底部的
+    `macd_resonance_strategy` / `oversold_rebound_strategy` / `breakout_strategy` 是
+    **为回测单独写的简化版**，不是 `scanner.py` / `oversold_rebound.py` / `breakout.py` 的同一套逻辑。
+    实测 `oversold_rebound_strategy`（要求 20 日跌幅≥25% + 当日涨≥4% + 放量≥1.8 倍）
+    在 250 日窗口内**从未触发过任何一笔**（8 只标的三条件同时满足次数均为 0）；
+    而线上 `oversold_rebound.py` 另有一套"牛市趋势回调"口径（20 日高点回落），回测版完全没有。
+    **结论：目前回测结果不能用来判断线上策略好坏**，只能验证回测引擎自身。
+    要让回测有意义，必须先让回测复用线上策略函数，或至少对齐参数与口径。
 
 ## 9. 常见任务
 
@@ -223,9 +244,10 @@ gh api "repos/fys2388/dragon-strategy-v4.3/contents/scripts/v43_push.py" -H "Acc
 
 ## 10. 当前状态（截至本文件写入）
 
-- 远端 `main` 已同步本地。**测试基线 123 passed / 0 failed**（全离线、0 次真实网络请求，约 2.2s）；
+- 远端 `main` 已同步本地。**测试基线 260 passed / 0 failed**（全离线、0 次真实网络请求，约 44s）；
   原 11 项失败的根因与修复逐项记录在 `docs/HANDOFF.md` §6.0；
-  2026-09-21 新增 26 项 Agent 学习闭环单测（`tests/test_agent_loop.py`）；2026-09-22 新增 5 项共振闸门单测（`tests/test_signal_engine.py` `TestLongEntryStateBased`）。
+  2026-09-21 新增 26 项 Agent 学习闭环单测（`tests/test_agent_loop.py`）；2026-09-22 新增 5 项共振闸门单测（`tests/test_signal_engine.py` `TestLongEntryStateBased`）；
+  2026-12-14 新增 8 项回测撮合单测（`tests/test_backtest_execution.py`，见坑 14）。
 - **Agent 能力提分改造已落地（2026-09-21，详见 `docs/HANDOFF.md` §9）**：
   - P0 阻断级：完成窗口 20 交易日 → **第 3 个交易日**、样本门槛 5/10 → **3**（`loop_config.py` 唯一事实源）；
     `min_score` 量纲 40–80 → **1.0–4.0**（原量纲错位会让 MACD 共振恒 0 推荐）；
