@@ -14,7 +14,7 @@ A 股 **MACD 多周期共振**短线选股系统（日线 + 60min + 30min + 15mi
 | GitHub | `fys2388/dragon-strategy-v4.3`（public，直接推 `main`） |
 | Python | 3.12.2 本地 / 3.11 GitHub Actions |
 | 依赖 | requests, pandas, numpy, akshare（`requirements.txt`） |
-| 测试 | **260 passed / 0 failed**，约 44s，**全程 0 次真实网络请求** |
+| 测试 | **282 passed / 0 failed**，约 43s，**全程 0 次真实网络请求** |
 
 ## 2. 铁律（违反会导致推送中断或撞车）
 
@@ -102,7 +102,7 @@ knowledge/                  知识库文档
 ```bash
 # 1. 改完先编译 + 跑全量单测
 python -m py_compile scripts/v43_push.py strategies/macd_resonance/scanner.py
-python -m pytest tests -q            # 当前基线 260 passed / 0 failed，约 44s
+python -m pytest tests -q            # 当前基线 282 passed / 0 failed，约 43s
 #    出现任何 failed = 回归；耗时明显变长 = 有单测在打真实行情接口（见坑 11）
 
 # 2. 提交（中文提交信息，与现有历史一致）
@@ -190,7 +190,7 @@ gh api "repos/fys2388/dragon-strategy-v4.3/contents/scripts/v43_push.py" -H "Acc
     `data_source._get_em_limit_pool_count()` 直接 `requests.get`；
     `signal_engine.check_long_entry(mode="auto")` 实时调 `get_market_score()`（→ 东财行情）。
     只 mock `_request_get` 会让单测发起真实 HTTP（实测 72 次/轮）。
-    当前全量基线约 44s（260 项）；改单测后若耗时明显超出这个量级，就是漏了 mock（见 `docs/HANDOFF.md` §6.0）。
+    当前全量基线约 43s（282 项）；改单测后若耗时明显超出这个量级，就是漏了 mock（见 `docs/HANDOFF.md` §6.0）。
 12. **写监控/告警时「查不到」≠「没发生」**：`scheduler_health_check.py` 踩过这个坑 ——
     GitHub API 调用失败（401/限流）时若仍把计数当 0，会半夜误报「Worker 停摆」，
     让人去 Cloudflare 控制台白查一轮。正确做法：API 失败时该条不参与判定（表里显示 ❓），
@@ -230,6 +230,30 @@ gh api "repos/fys2388/dragon-strategy-v4.3/contents/scripts/v43_push.py" -H "Acc
     而线上 `oversold_rebound.py` 另有一套"牛市趋势回调"口径（20 日高点回落），回测版完全没有。
     **结论：目前回测结果不能用来判断线上策略好坏**，只能验证回测引擎自身。
     要让回测有意义，必须先让回测复用线上策略函数，或至少对齐参数与口径。
+16. **超跌反弹「长期 0 推荐」的三个真 bug（2026-12-16 修复）**。此前一直以为是「参数太严」，
+    实测线上 run 49737687914（2026-12-16 震荡市）：**全市场 1200 只扫描 → 初筛 290 只 →
+    超跌条件 0 只**。同一天 MACD 共振推 3 只、趋势突破推 2 只，只有超跌反弹全灭。
+    逐层拆解出三个叠加 bug：
+    - **① `_calc_pullback_vol_ratio` 切片恒空**：`volumes.iloc[max(-1, ref_end-20):ref_end]`
+      下界写成 `-1`，而 `ref_end = -1-pullback_days` 恒小于 -1 → start > stop → 切片恒空
+      → **只要 `pullback_days>=1` 就返回 0.0**。后果：配置 `volume_shrink_min>0` 的环境
+      （牛市/震荡市 = 0.6）「回调期量比≥0.6」这一关**永远过不去**。下界应为 `-len(volumes)`。
+      修复后同一批样本该关从「全拒」变成 17 只全过。
+    - **② `drop_20d_min=0` 语义与注释相反**：原写法 `if drop < cfg["drop_20d_min"]`，
+      而 `drop<0` 表示**上涨**，所以「0 = 不做跌幅下限过滤」实际变成「只接受下跌股」，
+      把所有上涨标的也拒了。已改为 `if drop_floor > 0 and drop < drop_floor`。
+    - **③ 震荡市/强反弹违反「两口径二选一」**：`run()` 里跌幅下限与高点回调区间是 AND 关系，
+      `sideways` 原配置 `drop_20d_min=18` + `high=[8,20]` 同时设，
+      等于要求「20日跌≥18% 且 高点回调∈[8,20]%」，数学上几乎互斥。
+      `strong_rebound` 同样（15 + [6,18]）。已按设计约定改成二选一
+      （震荡市走回调口径 `drop_20d_min=0`，强反弹走真超跌 `high=[0,100]`）。
+    **修复后状态**：不再是「永久死」，但当天（2026-12-16）仍 0 通过——
+    卡在最后两关（`今日涨≥3.5%` 只剩 2 只、`量比≥1.8` 剩 0 只），属当日市场确实无信号。
+    ⚠️ 遗留观察（**未改，需人工决策**）：`pullback_days_max=8` 与 `high=[8,20]%` 不匹配——
+    实测高点回调落在 [8,20]% 的 79 只标的，回调天数中位数 **20 天**，≤8 天的只有 6 只；
+    放宽到 15 天可多放 14 只过第 2 关。是否放宽属策略保守性选择，需回测证据支撑，
+    不要为了让策略「出信号」而随意放宽。
+    回归测试见 `tests/test_oversold_regime_params.py`（22 项，全离线，锁定口径约定与量比计算）。
 
 ## 9. 常见任务
 
@@ -244,10 +268,16 @@ gh api "repos/fys2388/dragon-strategy-v4.3/contents/scripts/v43_push.py" -H "Acc
 
 ## 10. 当前状态（截至本文件写入）
 
-- 远端 `main` 已同步本地。**测试基线 260 passed / 0 failed**（全离线、0 次真实网络请求，约 44s）；
+- 远端 `main` 已同步本地。**测试基线 282 passed / 0 failed**（全离线、0 次真实网络请求，约 43s）；
   原 11 项失败的根因与修复逐项记录在 `docs/HANDOFF.md` §6.0；
   2026-09-21 新增 26 项 Agent 学习闭环单测（`tests/test_agent_loop.py`）；2026-09-22 新增 5 项共振闸门单测（`tests/test_signal_engine.py` `TestLongEntryStateBased`）；
-  2026-12-14 新增 8 项回测撮合单测（`tests/test_backtest_execution.py`，见坑 14）。
+  2026-12-14 新增 8 项回测撮合单测（`tests/test_backtest_execution.py`，见坑 14）；
+  2026-12-16 新增 22 项超跌反弹参数口径单测（`tests/test_oversold_regime_params.py`，见坑 16）。
+- **超跌反弹「长期 0 推荐」已定位并修复三个 bug（2026-12-16，见坑 16）**：
+  量比切片恒空、`drop_20d_min=0` 语义相反、震荡市/强反弹双口径 AND 叠加。
+  修复后策略不再恒死，但**仍需观察后续运行**是否恢复出信号
+  （2026-12-16 当日最后两关 `今日涨≥3.5%`/`量比≥1.8` 仍 0，属市场无信号）。
+  ⚠️ 遗留：`pullback_days_max=8` 与 `high=[8,20]%` 不匹配，未改，需回测证据后再决策。
 - **Agent 能力提分改造已落地（2026-09-21，详见 `docs/HANDOFF.md` §9）**：
   - P0 阻断级：完成窗口 20 交易日 → **第 3 个交易日**、样本门槛 5/10 → **3**（`loop_config.py` 唯一事实源）；
     `min_score` 量纲 40–80 → **1.0–4.0**（原量纲错位会让 MACD 共振恒 0 推荐）；

@@ -121,6 +121,20 @@ MACD_PARAMS = {
 #   现在 bull_market 改用「从 20 日高点回调 8%~15%」口径（趋势回调买入），
 #   熊市仍走「20 日跌幅 ≥25%」的真超跌口径。
 #   drop_20d_min 字段在牛市配为 0（不做跌幅下限过滤，改用 drop_from_20d_high_min/max 区间）。
+#
+# 🔒 强制约定（2026-12-16 补）：下面每个环境的「两口径」必须二选一，不能同时设！
+#   口径A 真超跌   = drop_20d_min > 0  且  drop_from_20d_high_* = (0, 100)
+#   口径B 趋势回调 = drop_20d_min = 0  且  drop_from_20d_high_* = (min>0, max)
+#   run() 里两个条件是 AND 关系（都 continue），同时设等于要求
+#   「20日跌≥X% 且 高点回调∈[a,b]」，数学上几乎互斥 → 通过率≈0。
+#   踩坑记录：
+#     - 牛市原设计 drop_20d_min=20 → 实测 run 35696267711 超跌条件 0 只（已修）
+#     - 震荡市原设计 drop_20d_min=18 + high=[8,20] → 实测 run 49737687914
+#       全市场 1200 只扫描「超跌条件通过 0 只」（2026-12-16，已修）
+#     - 强反弹原设计 drop_20d_min=15 + high=[6,18] → 同一问题（已修）
+#   另外 drop_20d_min=0 曾被写成 `if drop < cfg["drop_20d_min"]`，
+#   而 drop<0 表示上涨，结果「0=不过滤」实际变成「只接受下跌股」，
+#   已改为 `if drop_floor > 0 and drop < drop_floor`。
 OVERSOLD_PARAMS = {
     "bull_market": {
         "name": "牛市回调配置",
@@ -158,9 +172,12 @@ OVERSOLD_PARAMS = {
     },
     "strong_rebound": {
         "name": "强反弹配置",
+        # ⚠️ 两口径必须二选一（见文件头注释）：强反弹走「真超跌」，不设高点回调区间。
+        # 原配置同时设了 drop_20d_min=15 与 high=[6,18]，被 run() 的 AND 逻辑叠加后
+        # 通过率≈0（要同时满足「跌≥15%」和「高点回调 6~18%」，数学上几乎互斥）。
         "drop_20d_min": 15.0,
-        "drop_from_20d_high_min": 6.0,
-        "drop_from_20d_high_max": 18.0,
+        "drop_from_20d_high_min": 0.0,
+        "drop_from_20d_high_max": 100.0,
         "pullback_days": 3,
         "pullback_days_max": 8,
         "volume_shrink_min": 0.6,
@@ -174,7 +191,11 @@ OVERSOLD_PARAMS = {
     },
     "sideways": {
         "name": "震荡市配置",
-        "drop_20d_min": 18.0,
+        # ⚠️ 两口径必须二选一（见文件头注释）：震荡市指数横盘、个股无深度超跌，
+        # 走「从 20 日高点回调 8%~20%」口径，drop_20d_min 必须为 0（不启用跌幅下限）。
+        # 原配置 drop_20d_min=18 + high=[8,20] 双口径 AND 叠加，实测全市场 1200 只
+        # 扫描「超跌条件通过 0 只」（run 49737687914，2026-12-16 震荡市）。
+        "drop_20d_min": 0.0,
         "drop_from_20d_high_min": 8.0,
         "drop_from_20d_high_max": 20.0,
         "pullback_days": 3,

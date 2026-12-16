@@ -187,7 +187,14 @@ class OversoldReboundScanner:
 
     @staticmethod
     def _calc_pullback_vol_ratio(volumes, pullback_days: int) -> float:
-        """回调期平均量 / 前 20 日均量。回调期定义为最近 pullback_days 天（不含今日）。"""
+        """回调期平均量 / 前 20 日均量。回调期定义为最近 pullback_days 天（不含今日）。
+
+        ⚠️ 2026-12-16 修复：原写法 `volumes.iloc[max(-1, ref_end - 20):ref_end]`
+        把下界写成 `-1`，而 ref_end = -1 - pullback_days 恒小于 -1，
+        于是 start > stop，切片恒为空 → 只要 pullback_days>=1 就返回 0.0。
+        后果：配置了 volume_shrink_min>0 的环境（牛市/震荡市）这一关永远过不去，
+        全市场扫描「超跌条件通过 0 只」。下界应为 -len(volumes)。
+        """
         if pullback_days <= 0 or len(volumes) < 6:
             return 0.0
         # 回调期：今天之前 pullback_days 天的平均量
@@ -198,7 +205,10 @@ class OversoldReboundScanner:
         pb_avg = float(pb_slice.mean())
         # 基准：前 20 日（不含回调期与今日）的平均量
         ref_end = -1 - pullback_days if pullback_days < len(volumes) else -1
-        ref_slice = volumes.iloc[max(-1, ref_end - 20):ref_end]
+        ref_start = max(-len(volumes), ref_end - 20)
+        if ref_start >= ref_end:
+            return 0.0
+        ref_slice = volumes.iloc[ref_start:ref_end]
         if len(ref_slice) == 0 or float(ref_slice.mean()) <= 0:
             return 0.0
         return pb_avg / float(ref_slice.mean())
@@ -327,8 +337,13 @@ class OversoldReboundScanner:
             pb_vol = float(s.get("pullback_vol_ratio", 0))
 
             # 20 日跌幅下限（熊市口径）
-            if drop < cfg["drop_20d_min"]:
-                reject_reasons[f"20日跌幅{drop:.1f}%<{cfg['drop_20d_min']}%"] += 1
+            # ⚠️ drop_20d_min <= 0 表示「不启用跌幅下限过滤」（走高点回调口径）。
+            # 旧写法 `if drop < cfg["drop_20d_min"]` 在 drop_20d_min=0 时会把所有
+            # 上涨标的（drop<0）也拒掉，与「0=不过滤」的约定相反 —— 牛市/震荡市
+            # 因此被 100% 拒掉（实测全市场 1200 只扫描「超跌条件通过 0 只」）。
+            drop_floor = float(cfg.get("drop_20d_min", 0) or 0)
+            if drop_floor > 0 and drop < drop_floor:
+                reject_reasons[f"20日跌幅{drop:.1f}%<{drop_floor}%"] += 1
                 continue
             # 20 日高点回调区间（牛市回调口径）
             if high_min > 0 and (high_drop < high_min or high_drop > high_max):
