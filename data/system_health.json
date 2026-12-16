@@ -61,9 +61,10 @@
     "2026-12-10": 4,
     "2026-12-11": 2,
     "2026-12-14": 2,
-    "2026-12-15": 6
+    "2026-12-15": 6,
+    "2026-12-16": 0
   },
-  "consecutive_zero_days": 0,
+  "consecutive_zero_days": 1,
   "degradation_level": 0,
   "last_recommendation_date": "2026-12-15",
   "degradation_history": [
@@ -154,5 +155,5 @@
       "reason": "2026-11-23 出现推荐（距上次推荐0天）"
     }
   ],
-  "updated_at": "2026-12-15 15:00:04"
+  "updated_at": "2026-12-16 10:06:43"
 }
