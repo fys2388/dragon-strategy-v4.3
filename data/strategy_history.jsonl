@@ -575,3 +575,4 @@
 {"ts": "2026-12-23 10:31:18", "strategy": "resonance", "regime": "sideways", "market_score": 2.0, "can_open": false, "degradation_level": 0, "recommend_count": 0, "summary": "大盘评分 2.0 分 < 4，仅允许平仓/空仓，禁止新开多。", "entries": [], "exit_signals": []}
 {"ts": "2026-12-23 11:01:19", "strategy": "resonance", "regime": "sideways", "market_score": 2.0, "can_open": false, "degradation_level": 0, "recommend_count": 0, "summary": "大盘评分 2.0 分 < 4，仅允许平仓/空仓，禁止新开多。", "entries": [], "exit_signals": []}
 {"ts": "2026-12-23 11:31:16", "strategy": "resonance", "regime": "sideways", "market_score": 2.0, "can_open": false, "degradation_level": 0, "recommend_count": 0, "summary": "大盘评分 2.0 分 < 4，仅允许平仓/空仓，禁止新开多。", "entries": [], "exit_signals": []}
+{"ts": "2026-12-23 13:01:18", "strategy": "resonance", "regime": "sideways", "market_score": 2.0, "can_open": false, "degradation_level": 0, "recommend_count": 0, "summary": "大盘评分 2.0 分 < 4，仅允许平仓/空仓，禁止新开多。", "entries": [], "exit_signals": []}
